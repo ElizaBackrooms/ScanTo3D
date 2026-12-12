@@ -78,6 +78,7 @@ class SpatialCaptureController(
     @Volatile var roomCorners: List<Vec3> = emptyList()
 
     private var lastFrameTimeMs = 0L
+    private var lastImuEmitMs = 0L
     private var prevLumaSignature = FloatArray(0)
     private var lastCapturedYaw = Float.MAX_VALUE
     private var lastCapturedPitch = Float.MAX_VALUE
@@ -101,10 +102,13 @@ class SpatialCaptureController(
     fun nudgeManualPose(deltaYawRad: Float, deltaPitchRad: Float) {
         manualYawOffset += deltaYawRad
         manualPitchOffset = (manualPitchOffset + deltaPitchRad).coerceIn(-1.15f, 1.15f)
-        emitCombinedPose()
+        emitCombinedPose(force = true)
     }
 
-    private fun emitCombinedPose() {
+    private fun emitCombinedPose(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastImuEmitMs < 50L) return
+        lastImuEmitMs = now
         val yaw = sensorYaw + manualYawOffset
         val pitch = (sensorPitch + manualPitchOffset).coerceIn(-1.25f, 1.15f)
         _imuPose.value = ImuPose(
@@ -170,49 +174,19 @@ class SpatialCaptureController(
 
     /** Projects live captured wireframe mesh edges onto screen for fallback Polycam HUD. */
     fun projectLiveMeshEdges(accumulator: LiveMeshAccumulator): List<ScreenEdge2D> {
-        val snap = accumulator.snapshotForGl()
-        if (snap.edgeIndices.isEmpty() || snap.vertexCount == 0) return emptyList()
-
         val pose = _imuPose.value
         val fwd = pose.forwardVector()
         val right = pose.rightVector()
         val up = right.cross(fwd).normalize()
         val eye = Vec3(0f, eyeHeightMeters, 0f)
-
-        val projX = FloatArray(snap.vertexCount)
-        val projY = FloatArray(snap.vertexCount)
-        val vis = BooleanArray(snap.vertexCount)
-        for (i in 0 until snap.vertexCount) {
-            val b = i * 3
-            val rx = snap.vertices[b] - eye.x
-            val ry = snap.vertices[b + 1] - eye.y
-            val rz = snap.vertices[b + 2] - eye.z
-            val depth = rx * fwd.x + ry * fwd.y + rz * fwd.z
-            if (depth <= 0.15f) continue
-            val ndcX = (rx * right.x + ry * right.y + rz * right.z) / (depth * tanHalfFovH)
-            val ndcY = (rx * up.x + ry * up.y + rz * up.z) / (depth * tanHalfFovV)
-            projX[i] = (ndcX + 1f) * 0.5f
-            projY[i] = (1f - ndcY) * 0.5f
-            vis[i] = true
-        }
-
-        val edgeCount = snap.edgeIndices.size / 2
-        val stride = (edgeCount / 900).coerceAtLeast(1)
-        val out = ArrayList<ScreenEdge2D>(minOf(edgeCount, 900))
-        var e = 0
-        while (e < edgeCount) {
-            val a = snap.edgeIndices[e * 2]
-            val b = snap.edgeIndices[e * 2 + 1]
-            if (a < snap.vertexCount && b < snap.vertexCount && vis[a] && vis[b]) {
-                val x0 = projX[a]; val y0 = projY[a]
-                val x1 = projX[b]; val y1 = projY[b]
-                if ((x0 in -0.1f..1.1f && y0 in -0.1f..1.1f) || (x1 in -0.1f..1.1f && y1 in -0.1f..1.1f)) {
-                    out.add(ScreenEdge2D(x0, y0, x1, y1))
-                }
-            }
-            e += stride
-        }
-        return out
+        return accumulator.projectWireframeEdges(
+            eye = eye,
+            fwd = fwd,
+            right = right,
+            up = up,
+            tanHalfFovH = tanHalfFovH,
+            tanHalfFovV = tanHalfFovV
+        )
     }
 
     fun projectCornersToScreen(corners: List<Vec3>): List<Pair<Float, Float>> {
@@ -283,6 +257,7 @@ class SpatialCaptureController(
         val vPlane = if (hasChroma) image.planes[2] else null
         val uBuf = uPlane?.buffer
         val vBuf = vPlane?.buffer
+        val rotDeg = ((image.imageInfo.rotationDegrees % 360) + 360) % 360
 
         val cols = sampleStep.coerceIn(10, 18)
         val rows = (cols * 3 / 4).coerceIn(8, 14)
@@ -299,10 +274,18 @@ class SpatialCaptureController(
 
         for (r in 0 until rows) {
             val ny = 0.06f + 0.88f * (r.toFloat() / (rows - 1).coerceAtLeast(1))
-            val py = (ny * (height - 2)).toInt().coerceIn(1, height - 2)
             for (c in 0 until cols) {
                 val nx = 0.06f + 0.88f * (c.toFloat() / (cols - 1).coerceAtLeast(1))
-                val px = (nx * (width - 2)).toInt().coerceIn(1, width - 2)
+
+                // Map screen-normalized (nx, ny) into unrotated camera sensor buffer coordinates
+                val (su, sv) = when (rotDeg) {
+                    90 -> ny to (1f - nx)
+                    180 -> (1f - nx) to (1f - ny)
+                    270 -> (1f - ny) to nx
+                    else -> nx to ny
+                }
+                val px = (su * (width - 2)).toInt().coerceIn(1, width - 2)
+                val py = (sv * (height - 2)).toInt().coerceIn(1, height - 2)
 
                 val lumaIdx = py * yRowStride + px * yPixStride
                 if (lumaIdx >= yBuf.limit()) continue

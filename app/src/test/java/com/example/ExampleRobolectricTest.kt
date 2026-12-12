@@ -162,5 +162,86 @@ class ExampleRobolectricTest {
         assertEquals(18, loaded.capturedTriangles.size / 3)
         assertEquals(16, loaded.mesh.vertexCount)
         assertEquals(18, loaded.mesh.triangleCount)
+
+        // Zero-copy wireframe edge projection for CameraX HUD must project wall edges into normalized viewport
+        val projectedEdges = accumulator.projectWireframeEdges(
+            eye = Vec3(0.3f, 0.3f, 0f),
+            fwd = Vec3(0f, 0f, -1f),
+            right = Vec3(1f, 0f, 0f),
+            up = Vec3(0f, 1f, 0f),
+            tanHalfFovH = 0.58f,
+            tanHalfFovV = 0.78f
+        )
+        assertTrue("Expected projected wireframe edges in viewport", projectedEdges.isNotEmpty())
+        assertTrue(projectedEdges.all { it.x0 in -0.2f..1.2f && it.x1 in -0.2f..1.2f })
+    }
+
+    @Test
+    fun glbJsonIsValidWithAndWithoutColorsAndObjUsesCustomMtlName() {
+        val corners = listOf(
+            Vec3(-1.5f, 0f, -1.5f),
+            Vec3(1.5f, 0f, -1.5f),
+            Vec3(1.5f, 0f, 1.5f),
+            Vec3(-1.5f, 0f, 1.5f)
+        )
+        val mesh = SpatialMeshProcessor.buildMesh(emptyList(), corners, 2.4f, 12, false)
+
+        // 1. GLB with vertex colors + tricky title characters (quotes, backslash, newline)
+        val trickyTitle = "Living \"Room\" \\ Floor\n#1"
+        val glbWithColors = ByteArrayOutputStream()
+        ExportEngine.export(
+            mesh,
+            ExportFormat.GLB,
+            ExportOptions(preset = ExportPreset.BLENDER, includeVertexColors = true),
+            trickyTitle,
+            glbWithColors
+        )
+        val jsonWithColors = extractGlbJson(glbWithColors.toByteArray())
+        assertEquals(4, jsonWithColors.getJSONArray("accessors").length())
+        assertEquals(4, jsonWithColors.getJSONArray("bufferViews").length())
+        val attrsWithColors = jsonWithColors.getJSONArray("meshes").getJSONObject(0)
+            .getJSONArray("primitives").getJSONObject(0).getJSONObject("attributes")
+        assertTrue(attrsWithColors.has("COLOR_0"))
+
+        // 2. GLB without vertex colors must omit COLOR_0 and shrink accessors/bufferViews to 3
+        val glbNoColors = ByteArrayOutputStream()
+        ExportEngine.export(
+            mesh,
+            ExportFormat.GLB,
+            ExportOptions(preset = ExportPreset.BLENDER, includeVertexColors = false),
+            trickyTitle,
+            glbNoColors
+        )
+        val jsonNoColors = extractGlbJson(glbNoColors.toByteArray())
+        assertEquals(3, jsonNoColors.getJSONArray("accessors").length())
+        assertEquals(3, jsonNoColors.getJSONArray("bufferViews").length())
+        val attrsNoColors = jsonNoColors.getJSONArray("meshes").getJSONObject(0)
+            .getJSONArray("primitives").getJSONObject(0).getJSONObject("attributes")
+        assertTrue(!attrsNoColors.has("COLOR_0"))
+        assertEquals(2, jsonNoColors.getJSONArray("meshes").getJSONObject(0)
+            .getJSONArray("primitives").getJSONObject(0).getInt("indices"))
+
+        // 3. OBJ custom mtllib filename matches companion .mtl file
+        val objOut = ByteArrayOutputStream()
+        ExportEngine.writeObj(
+            mesh,
+            ExportOptions(preset = ExportPreset.BRYCE_3D),
+            "Kitchen",
+            objOut,
+            mtlFileName = "kitchen_bryce.mtl"
+        )
+        val objText = objOut.toString(Charsets.UTF_8.name())
+        assertTrue(objText.contains("mtllib kitchen_bryce.mtl"))
+    }
+
+    private fun extractGlbJson(glbBytes: ByteArray): org.json.JSONObject {
+        val header = ByteBuffer.wrap(glbBytes, 0, 20).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(0x46546C67, header.int) // "glTF"
+        assertEquals(2, header.int)
+        assertEquals(glbBytes.size, header.int)
+        val jsonChunkLen = header.int
+        assertEquals(0x4E4F534A, header.int) // "JSON"
+        val jsonText = String(glbBytes, 20, jsonChunkLen, Charsets.UTF_8).trim()
+        return org.json.JSONObject(jsonText)
     }
 }

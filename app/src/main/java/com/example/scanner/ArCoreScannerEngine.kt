@@ -101,11 +101,13 @@ class ArCoreScannerRenderer(
     private val sessionLock = Any()
 
     private var session: Session? = null
-    private var sessionCreated = false
+    private var fatalArFailure = false
+    private var arInstallRequested = false
     private var isResumed = false
     private var viewportWidth = 1
     private var viewportHeight = 1
     private var viewportChanged = true
+    private var boundTextureId = -1
 
     private val _telemetry = MutableStateFlow(ArLiveTelemetry())
     val telemetry: StateFlow<ArLiveTelemetry> = _telemetry.asStateFlow()
@@ -170,16 +172,44 @@ class ArCoreScannerRenderer(
             } catch (_: Throwable) {
             } finally {
                 session = null
-                sessionCreated = false
+                boundTextureId = -1
+                viewportChanged = true
             }
         }
     }
 
     private fun ensureSessionLocked(): Session? {
         if (session != null) return session
-        if (sessionCreated) return null
-        sessionCreated = true
+        if (fatalArFailure) return null
         return try {
+            val arInstalled = HardwareCapabilities.isArCoreApkInstalled(context)
+            val canInstallViaPlay = HardwareCapabilities.canInvokePlayStoreArInstall(context)
+            if (!arInstalled && !canInstallViaPlay) {
+                throw IllegalStateException("Google Play Services for AR is not installed on this device")
+            }
+
+            val availability = com.google.ar.core.ArCoreApk.getInstance().checkAvailability(context)
+            if (availability != com.google.ar.core.ArCoreApk.Availability.SUPPORTED_INSTALLED) {
+                if (!canInstallViaPlay) {
+                    throw IllegalStateException("ARCore unavailable ($availability)")
+                }
+                val activity = context.findActivity()
+                if (activity != null) {
+                    when (com.google.ar.core.ArCoreApk.getInstance().requestInstall(activity, !arInstallRequested)) {
+                        com.google.ar.core.ArCoreApk.InstallStatus.INSTALL_REQUESTED -> {
+                            arInstallRequested = true
+                            _telemetry.value = _telemetry.value.copy(
+                                isArActive = false,
+                                isTracking = false,
+                                trackingHeadline = "Installing Google Play Services for AR…"
+                            )
+                            return null
+                        }
+                        com.google.ar.core.ArCoreApk.InstallStatus.INSTALLED -> Unit
+                    }
+                }
+            }
+
             val s = Session(context)
             val config = Config(s).apply {
                 planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
@@ -210,6 +240,8 @@ class ArCoreScannerRenderer(
             }
             s.configure(config)
             session = s
+            boundTextureId = -1
+            viewportChanged = true
             _telemetry.value = _telemetry.value.copy(
                 isArActive = true,
                 depthApiActive = depthSupported,
@@ -225,43 +257,61 @@ class ArCoreScannerRenderer(
 
     private fun handleSessionFailureLocked(e: Throwable) {
         val reason = e.javaClass.simpleName + (e.message?.let { ": $it" } ?: "")
+        val isTransientCameraBusy = e.javaClass.simpleName.contains("CameraNotAvailable")
         try {
             session?.close()
         } catch (_: Throwable) {
         }
         session = null
+        boundTextureId = -1
+        viewportChanged = true
+        if (!isTransientCameraBusy) {
+            fatalArFailure = true
+        }
         _telemetry.value = _telemetry.value.copy(
             isArActive = false,
             isTracking = false,
-            trackingHeadline = "ARCore unavailable ($reason)"
+            trackingHeadline = if (isTransientCameraBusy) "Camera busy — retrying ARCore…" else "ARCore unavailable ($reason)"
         )
-        mainHandler.post { onArUnavailable(reason) }
+        if (!isTransientCameraBusy) {
+            mainHandler.post { onArUnavailable(reason) }
+        }
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES20.glClearColor(0.03f, 0.05f, 0.08f, 1.0f)
         backgroundRenderer.createOnGlThread()
         liveMeshRenderer.createOnGlThread()
+        synchronized(sessionLock) {
+            boundTextureId = -1
+            viewportChanged = true
+        }
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         GLES20.glViewport(0, 0, width, height)
-        viewportWidth = width.coerceAtLeast(1)
-        viewportHeight = height.coerceAtLeast(1)
-        viewportChanged = true
+        synchronized(sessionLock) {
+            viewportWidth = width.coerceAtLeast(1)
+            viewportHeight = height.coerceAtLeast(1)
+            viewportChanged = true
+        }
     }
 
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
         synchronized(sessionLock) {
             val s = session ?: return
-            if (!isResumed || backgroundRenderer.cameraTextureId == -1) return
+            val texId = backgroundRenderer.cameraTextureId
+            if (!isResumed || texId == -1) return
 
             try {
+                if (boundTextureId != texId) {
+                    s.setCameraTextureName(texId)
+                    boundTextureId = texId
+                }
                 if (viewportChanged) {
                     val rotation = getDisplayRotation(context)
                     s.setDisplayGeometry(rotation, viewportWidth, viewportHeight)
-                    s.setCameraTextureName(backgroundRenderer.cameraTextureId)
                     viewportChanged = false
                 }
 
@@ -327,30 +377,41 @@ class ArCoreScannerRenderer(
                     lastCamPosePos = camPos
                     lastCamForward = forward
 
-                    var gotDepthPatch = false
-                    if (depthSupported) {
-                        val depthPatch = extractDenseDepthGridPatch(frame, pose, trackedPlanes)
-                        if (depthPatch.vertices.isNotEmpty()) {
-                            onPatchCaptured(depthPatch)
-                            gotDepthPatch = true
+                    var sharedCamImg: Image? = null
+                    try {
+                        sharedCamImg = try {
+                            frame.acquireCameraImage()
+                        } catch (_: Throwable) {
+                            null
                         }
-                    }
 
-                    // Always harvest triangulated architectural planes (flat floors, walls, tables)
-                    if (trackedPlanes.isNotEmpty() && (now - lastPlaneCaptureMs >= 360L || !gotDepthPatch)) {
-                        lastPlaneCaptureMs = now
-                        val planePatch = extractTrackedPlanesPatch(frame, pose, trackedPlanes)
-                        if (planePatch.vertices.isNotEmpty()) {
-                            onPatchCaptured(planePatch)
+                        var gotDepthPatch = false
+                        if (depthSupported) {
+                            val depthPatch = extractDenseDepthGridPatch(frame, pose, trackedPlanes, sharedCamImg)
+                            if (depthPatch.vertices.isNotEmpty()) {
+                                onPatchCaptured(depthPatch)
+                                gotDepthPatch = true
+                            }
                         }
-                    }
 
-                    // Fallback to triangulated SLAM point cloud if depth isn't warm yet
-                    if (!gotDepthPatch && trackedPlanes.isEmpty()) {
-                        val slamPatch = extractSlamPatch(frame, pose, trackedPlanes)
-                        if (slamPatch.vertices.isNotEmpty()) {
-                            onPatchCaptured(slamPatch)
+                        // Always harvest triangulated architectural planes (flat floors, walls, tables)
+                        if (trackedPlanes.isNotEmpty() && (now - lastPlaneCaptureMs >= 360L || !gotDepthPatch)) {
+                            lastPlaneCaptureMs = now
+                            val planePatch = extractTrackedPlanesPatch(frame, pose, trackedPlanes, sharedCamImg)
+                            if (planePatch.vertices.isNotEmpty()) {
+                                onPatchCaptured(planePatch)
+                            }
                         }
+
+                        // Fallback to triangulated SLAM point cloud if depth isn't warm yet
+                        if (!gotDepthPatch && trackedPlanes.isEmpty()) {
+                            val slamPatch = extractSlamPatch(frame, pose, trackedPlanes, sharedCamImg)
+                            if (slamPatch.vertices.isNotEmpty()) {
+                                onPatchCaptured(slamPatch)
+                            }
+                        }
+                    } finally {
+                        try { sharedCamImg?.close() } catch (_: Throwable) {}
                     }
                 }
 
@@ -361,12 +422,7 @@ class ArCoreScannerRenderer(
                     val distMeters = centerHit?.first?.distanceTo(camPos)
                     val hitSrc = centerHit?.second ?: ""
 
-                    val projectedPlanes = if (!isActivelyCapturing || liveAccumulator.version == 0) {
-                        projectPlanesToScreen(trackedPlanes)
-                    } else {
-                        // Once live 3D mesh is painting, keep plane outlines subtle & uncluttered
-                        projectPlanesToScreen(trackedPlanes)
-                    }
+                    val projectedPlanes = projectPlanesToScreen(trackedPlanes)
                     val projectedCorners = projectCornersToScreen(currentCornerAnchors)
 
                     val headline = when {
@@ -411,11 +467,11 @@ class ArCoreScannerRenderer(
     private fun extractDenseDepthGridPatch(
         frame: Frame,
         cameraPose: Pose,
-        trackedPlanes: List<Plane>
+        trackedPlanes: List<Plane>,
+        cameraImage: Image?
     ): CapturedMeshPatch {
         var depthImage: Image? = null
         var confImage: Image? = null
-        var cameraImage: Image? = null
 
         try {
             if (hasSmoothDepth) {
@@ -438,12 +494,6 @@ class ArCoreScannerRenderer(
                 }
             }
             val dImg = depthImage ?: return CapturedMeshPatch(emptyList(), IntArray(0))
-
-            cameraImage = try {
-                frame.acquireCameraImage()
-            } catch (_: Throwable) {
-                null
-            }
 
             val depthW = dImg.width
             val depthH = dImg.height
@@ -489,7 +539,7 @@ class ArCoreScannerRenderer(
             val camLocal = FloatArray(3)
             val worldPt = FloatArray(3)
 
-            // Inset slightly from outer frame border (5%..95%) where depth is cleanest
+            // Inset slightly from outer frame border (6%..94%) where depth is cleanest
             for (r in 0 until rows) {
                 val fracV = 0.06f + 0.88f * (r.toFloat() / (rows - 1).coerceAtLeast(1))
                 val v = (fracV * (depthH - 1)).toInt().coerceIn(0, depthH - 1)
@@ -508,9 +558,11 @@ class ArCoreScannerRenderer(
                     val dIdx = v * depthRowStride + u * depthPixStride
                     if (dIdx + 1 >= depthBuf.limit()) continue
 
-                    // Android DEPTH16 stores 13-bit millimeter depth in lower bits (0x1FFF)
-                    val depthMm = depthBuf.getShort(dIdx).toInt() and 0x1FFF
-                    if (depthMm !in 220..5000) continue
+                    // ARCore 1.31+ acquireDepthImage16Bits() / acquireRawDepthImage16Bits()
+                    // encode full unsigned 16-bit millimeters (0..65535 mm; 0 = invalid).
+                    // Masking with 0xFFFF prevents distant pixels (>= 8.19m) from wrapping into phantom walls.
+                    val depthMm = depthBuf.getShort(dIdx).toInt() and 0xFFFF
+                    if (depthMm !in 220..5500) continue
 
                     val depthM = depthMm * 0.001f
                     camLocal[0] = (u - cx) * depthM / fx
@@ -576,7 +628,6 @@ class ArCoreScannerRenderer(
         } finally {
             try { depthImage?.close() } catch (_: Throwable) {}
             try { confImage?.close() } catch (_: Throwable) {}
-            try { cameraImage?.close() } catch (_: Throwable) {}
         }
     }
 
@@ -587,106 +638,97 @@ class ArCoreScannerRenderer(
     private fun extractTrackedPlanesPatch(
         frame: Frame,
         cameraPose: Pose,
-        planes: List<Plane>
+        planes: List<Plane>,
+        cameraImage: Image?
     ): CapturedMeshPatch {
-        var cameraImage: Image? = null
-        try {
-            cameraImage = try {
-                frame.acquireCameraImage()
-            } catch (_: Throwable) {
-                null
+        val intrinsics = frame.camera.imageIntrinsics
+        val invPose = cameraPose.inverse()
+
+        val verts = ArrayList<SpatialPoint>(512)
+        val tris = ArrayList<Int>(1024)
+        val localPt = FloatArray(3)
+        val worldPt = FloatArray(3)
+
+        for (plane in planes) {
+            if (plane.extentX < 0.25f || plane.extentZ < 0.25f) continue
+            val poly = plane.polygon ?: continue
+            val n = poly.limit() / 2
+            if (n < 3) continue
+
+            val surfaceType = when (plane.type) {
+                Plane.Type.HORIZONTAL_UPWARD_FACING -> SpatialPoint.SURFACE_FLOOR
+                Plane.Type.HORIZONTAL_DOWNWARD_FACING -> SpatialPoint.SURFACE_CEILING
+                Plane.Type.VERTICAL -> SpatialPoint.SURFACE_WALL
             }
-            val intrinsics = frame.camera.imageIntrinsics
-            val invPose = cameraPose.inverse()
+            val fallbackColor = when (surfaceType) {
+                SpatialPoint.SURFACE_FLOOR -> AndroidColor.rgb(122, 138, 154)
+                SpatialPoint.SURFACE_CEILING -> AndroidColor.rgb(186, 196, 206)
+                else -> AndroidColor.rgb(194, 202, 212)
+            }
 
-            val verts = ArrayList<SpatialPoint>(512)
-            val tris = ArrayList<Int>(1024)
-            val localPt = FloatArray(3)
-            val worldPt = FloatArray(3)
+            val pose = plane.centerPose
+            val polyX = FloatArray(n)
+            val polyZ = FloatArray(n)
+            var cx = 0f
+            var cz = 0f
+            for (i in 0 until n) {
+                polyX[i] = poly.get(i * 2)
+                polyZ[i] = poly.get(i * 2 + 1)
+                cx += polyX[i]
+                cz += polyZ[i]
+            }
+            cx /= n
+            cz /= n
 
-            for (plane in planes) {
-                if (plane.extentX < 0.25f || plane.extentZ < 0.25f) continue
-                val poly = plane.polygon ?: continue
-                val n = poly.limit() / 2
-                if (n < 3) continue
+            fun addPlaneVertex(lx: Float, lz: Float): Int {
+                localPt[0] = lx; localPt[1] = 0f; localPt[2] = lz
+                pose.transformPoint(localPt, 0, worldPt, 0)
+                val uv = projectWorldToSensorUv(worldPt[0], worldPt[1], worldPt[2], invPose, intrinsics)
+                val col = if (uv != null && cameraImage != null) {
+                    sampleYuvColor(cameraImage, uv.first, uv.second)
+                } else fallbackColor
+                val idx = verts.size
+                verts.add(SpatialPoint(worldPt[0], worldPt[1], worldPt[2], col, surfaceType))
+                return idx
+            }
 
-                val surfaceType = when (plane.type) {
-                    Plane.Type.HORIZONTAL_UPWARD_FACING -> SpatialPoint.SURFACE_FLOOR
-                    Plane.Type.HORIZONTAL_DOWNWARD_FACING -> SpatialPoint.SURFACE_CEILING
-                    Plane.Type.VERTICAL -> SpatialPoint.SURFACE_WALL
-                }
-                val fallbackColor = when (surfaceType) {
-                    SpatialPoint.SURFACE_FLOOR -> AndroidColor.rgb(122, 138, 154)
-                    SpatialPoint.SURFACE_CEILING -> AndroidColor.rgb(186, 196, 206)
-                    else -> AndroidColor.rgb(194, 202, 212)
-                }
+            // Concentric rings subdivide large floors/walls into clean ~25cm triangles
+            val rings = ((maxOf(plane.extentX, plane.extentZ) / 0.35f).toInt()).coerceIn(2, 6)
+            val centerIdx = addPlaneVertex(cx, cz)
+            val ringIndices = Array(rings) { IntArray(n) }
 
-                val pose = plane.centerPose
-                val polyX = FloatArray(n)
-                val polyZ = FloatArray(n)
-                var cx = 0f
-                var cz = 0f
+            for (r in 1..rings) {
+                val f = r.toFloat() / rings
                 for (i in 0 until n) {
-                    polyX[i] = poly.get(i * 2)
-                    polyZ[i] = poly.get(i * 2 + 1)
-                    cx += polyX[i]
-                    cz += polyZ[i]
-                }
-                cx /= n
-                cz /= n
-
-                fun addPlaneVertex(lx: Float, lz: Float): Int {
-                    localPt[0] = lx; localPt[1] = 0f; localPt[2] = lz
-                    pose.transformPoint(localPt, 0, worldPt, 0)
-                    val uv = projectWorldToSensorUv(worldPt[0], worldPt[1], worldPt[2], invPose, intrinsics)
-                    val col = if (uv != null && cameraImage != null) {
-                        sampleYuvColor(cameraImage, uv.first, uv.second)
-                    } else fallbackColor
-                    val idx = verts.size
-                    verts.add(SpatialPoint(worldPt[0], worldPt[1], worldPt[2], col, surfaceType))
-                    return idx
-                }
-
-                // Concentric rings subdivide large floors/walls into clean ~25cm triangles
-                val rings = ((maxOf(plane.extentX, plane.extentZ) / 0.35f).toInt()).coerceIn(2, 6)
-                val centerIdx = addPlaneVertex(cx, cz)
-                val ringIndices = Array(rings) { IntArray(n) }
-
-                for (r in 1..rings) {
-                    val f = r.toFloat() / rings
-                    for (i in 0 until n) {
-                        ringIndices[r - 1][i] = addPlaneVertex(
-                            cx + (polyX[i] - cx) * f,
-                            cz + (polyZ[i] - cz) * f
-                        )
-                    }
-                }
-
-                for (i in 0 until n) {
-                    val next = (i + 1) % n
-                    tris.add(centerIdx); tris.add(ringIndices[0][i]); tris.add(ringIndices[0][next])
-                    for (r in 1 until rings) {
-                        val a = ringIndices[r - 1][i]
-                        val b = ringIndices[r - 1][next]
-                        val c = ringIndices[r][next]
-                        val d = ringIndices[r][i]
-                        tris.add(a); tris.add(d); tris.add(c)
-                        tris.add(a); tris.add(c); tris.add(b)
-                    }
+                    ringIndices[r - 1][i] = addPlaneVertex(
+                        cx + (polyX[i] - cx) * f,
+                        cz + (polyZ[i] - cz) * f
+                    )
                 }
             }
-            return CapturedMeshPatch(verts, tris.toIntArray())
-        } finally {
-            try { cameraImage?.close() } catch (_: Throwable) {}
+
+            for (i in 0 until n) {
+                val next = (i + 1) % n
+                tris.add(centerIdx); tris.add(ringIndices[0][i]); tris.add(ringIndices[0][next])
+                for (r in 1 until rings) {
+                    val a = ringIndices[r - 1][i]
+                    val b = ringIndices[r - 1][next]
+                    val c = ringIndices[r][next]
+                    val d = ringIndices[r][i]
+                    tris.add(a); tris.add(d); tris.add(c)
+                    tris.add(a); tris.add(c); tris.add(b)
+                }
+            }
         }
+        return CapturedMeshPatch(verts, tris.toIntArray())
     }
 
     private fun extractSlamPatch(
         frame: Frame,
         cameraPose: Pose,
-        trackedPlanes: List<Plane>
+        trackedPlanes: List<Plane>,
+        cameraImage: Image?
     ): CapturedMeshPatch {
-        var cameraImage: Image? = null
         val pointCloud = try {
             frame.acquirePointCloud()
         } catch (_: Throwable) {
@@ -696,11 +738,6 @@ class ArCoreScannerRenderer(
             val buf = pointCloud.points
             if (buf.remaining() < 4) return CapturedMeshPatch(emptyList(), IntArray(0))
 
-            cameraImage = try {
-                frame.acquireCameraImage()
-            } catch (_: Throwable) {
-                null
-            }
             val intrinsics = frame.camera.imageIntrinsics
             val invPose = cameraPose.inverse()
 
@@ -762,7 +799,6 @@ class ArCoreScannerRenderer(
             return CapturedMeshPatch(verts, tris.toIntArray())
         } finally {
             try { pointCloud.release() } catch (_: Throwable) {}
-            try { cameraImage?.close() } catch (_: Throwable) {}
         }
     }
 

@@ -7,6 +7,9 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import com.google.ar.core.ArCoreApk
 
+import android.content.Intent
+import android.os.Build
+
 data class SensorReadiness(
     val hasRearCamera: Boolean = false,
     val hasHardwareDepth: Boolean = false,
@@ -18,6 +21,53 @@ data class SensorReadiness(
 )
 
 object HardwareCapabilities {
+
+    private const val ARCORE_PACKAGE = "com.google.ar.core"
+    private const val PLAY_STORE_PACKAGE = "com.android.vending"
+    private const val PLAY_INSTALL_SERVICE_ACTION = "com.google.android.play.core.install.BIND_INSTALL_SERVICE"
+
+    fun isArCoreApkInstalled(context: Context): Boolean {
+        return try {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(ARCORE_PACKAGE, 0)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun canInvokePlayStoreArInstall(context: Context): Boolean {
+        if (isEmulatorEnvironment()) return false
+        return try {
+            val pm = context.packageManager
+            val appInfo = pm.getApplicationInfo(PLAY_STORE_PACKAGE, 0)
+            if (!appInfo.enabled) return false
+            val intent = Intent(PLAY_INSTALL_SERVICE_ACTION).setPackage(PLAY_STORE_PACKAGE)
+            @Suppress("DEPRECATION")
+            val resolved = pm.queryIntentServices(intent, 0)
+            resolved.isNotEmpty()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun isEmulatorEnvironment(): Boolean {
+        val fp = Build.FINGERPRINT.lowercase()
+        val model = Build.MODEL.lowercase()
+        val prod = Build.PRODUCT.lowercase()
+        val brand = Build.BRAND.lowercase()
+        val device = Build.DEVICE.lowercase()
+        return fp.startsWith("generic") ||
+            fp.startsWith("unknown") ||
+            fp.contains("emulator") ||
+            model.contains("google_sdk") ||
+            model.contains("emulator") ||
+            model.contains("android sdk built for") ||
+            prod.contains("sdk_gphone") ||
+            prod.contains("emulator") ||
+            prod.contains("vbox") ||
+            (brand.startsWith("generic") && device.startsWith("generic"))
+    }
 
     fun probe(context: Context): SensorReadiness {
         var hasRearCamera = false
@@ -42,10 +92,15 @@ object HardwareCapabilities {
             // Gracefully handle restricted camera access before permission
         }
 
-        val hasArCore = try {
-            val availability = ArCoreApk.getInstance().checkAvailability(context)
-            availability.isSupported || availability.isTransient
-        } catch (_: Throwable) {
+        val arInstalled = isArCoreApkInstalled(context)
+        val hasArCore = if (arInstalled || canInvokePlayStoreArInstall(context)) {
+            try {
+                val availability = ArCoreApk.getInstance().checkAvailability(context)
+                availability.isSupported || (arInstalled && availability.isTransient)
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
             false
         }
 

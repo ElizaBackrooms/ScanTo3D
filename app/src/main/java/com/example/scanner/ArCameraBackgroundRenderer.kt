@@ -60,6 +60,8 @@ class ArCameraBackgroundRenderer {
         GLES20.glAttachShader(programId, vertexShader)
         GLES20.glAttachShader(programId, fragmentShader)
         GLES20.glLinkProgram(programId)
+        GLES20.glDeleteShader(vertexShader)
+        GLES20.glDeleteShader(fragmentShader)
 
         positionAttrib = GLES20.glGetAttribLocation(programId, "a_Position")
         texCoordAttrib = GLES20.glGetAttribLocation(programId, "a_TexCoord")

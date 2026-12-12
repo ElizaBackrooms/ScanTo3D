@@ -254,11 +254,15 @@ fun ScannerScreen(
         uiState.isScanning,
         uiState.isPaused,
         uiState.canFinish,
+        uiState.pointCount,
+        uiState.cornerAnchors.size,
         uiState.captureDensity,
+        activeTier,
         showCalibration,
         showRadarHud,
         showLiveMesh,
-        engineMode
+        engineMode,
+        arFallbackReason
     ) {
         listOf(
             RetroMenuCategory(
@@ -449,38 +453,11 @@ fun ScannerScreen(
                                             )
                                         }
                                         hasCameraPermission && engineMode == ScannerEngineMode.CAMERAX_IMU && cameraBindError == null -> {
-                                            AndroidView(
-                                                modifier = Modifier.fillMaxSize(),
-                                                factory = { ctx ->
-                                                    val previewView = PreviewView(ctx).apply {
-                                                        scaleType = PreviewView.ScaleType.FILL_CENTER
-                                                    }
-                                                    val providerFuture = ProcessCameraProvider.getInstance(ctx)
-                                                    providerFuture.addListener({
-                                                        try {
-                                                            val cameraProvider = providerFuture.get()
-                                                            val preview = Preview.Builder().build().also {
-                                                                it.surfaceProvider = previewView.surfaceProvider
-                                                            }
-                                                            val imageAnalysis = ImageAnalysis.Builder()
-                                                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                                                .build()
-                                                                .also {
-                                                                    it.setAnalyzer(analysisExecutor, captureController.createImageAnalyzer())
-                                                                }
-                                                            val selector = if (cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
-                                                                CameraSelector.DEFAULT_BACK_CAMERA
-                                                            } else {
-                                                                CameraSelector.DEFAULT_FRONT_CAMERA
-                                                            }
-                                                            cameraProvider.unbindAll()
-                                                            cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, imageAnalysis)
-                                                        } catch (e: Exception) {
-                                                            cameraBindError = e.message ?: "Camera unavailable"
-                                                        }
-                                                    }, ContextCompat.getMainExecutor(ctx))
-                                                    previewView
-                                                }
+                                            CameraXPreviewSurface(
+                                                captureController = captureController,
+                                                analysisExecutor = analysisExecutor,
+                                                onBindError = { cameraBindError = it },
+                                                modifier = Modifier.fillMaxSize()
                                             )
                                         }
                                     }
@@ -703,6 +680,63 @@ private fun ArCoreCameraSurface(
                 renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
                 glViewRef = this
             }
+        }
+    )
+}
+
+@Composable
+private fun CameraXPreviewSurface(
+    captureController: SpatialCaptureController,
+    analysisExecutor: java.util.concurrent.ExecutorService,
+    onBindError: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try {
+                boundProvider?.unbindAll()
+            } catch (_: Throwable) {
+            }
+            boundProvider = null
+        }
+    }
+
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            val previewView = PreviewView(ctx).apply {
+                scaleType = PreviewView.ScaleType.FILL_CENTER
+            }
+            val providerFuture = ProcessCameraProvider.getInstance(ctx)
+            providerFuture.addListener({
+                try {
+                    val cameraProvider = providerFuture.get()
+                    boundProvider = cameraProvider
+                    val preview = Preview.Builder().build().also {
+                        it.surfaceProvider = previewView.surfaceProvider
+                    }
+                    val imageAnalysis = ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+                        .also {
+                            it.setAnalyzer(analysisExecutor, captureController.createImageAnalyzer())
+                        }
+                    val selector = if (cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
+                        CameraSelector.DEFAULT_BACK_CAMERA
+                    } else {
+                        CameraSelector.DEFAULT_FRONT_CAMERA
+                    }
+                    cameraProvider.unbindAll()
+                    cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, imageAnalysis)
+                } catch (e: Exception) {
+                    onBindError(e.message ?: "Camera unavailable")
+                }
+            }, ContextCompat.getMainExecutor(ctx))
+            previewView
         }
     )
 }

@@ -127,7 +127,17 @@ fun StudioScreen(
         safExportLauncher.launch(viewModel.suggestedExportFileName(fmt))
     }
 
-    val menus = remember(uiState.shadingMode, uiState.activeTool, uiState.smoothSurface, uiState.measurementUnit, uiState.exportOptions.preset, expandedViewport) {
+    val menus = remember(
+        uiState.shadingMode,
+        uiState.activeTool,
+        uiState.smoothSurface,
+        uiState.voxelSizeCm,
+        uiState.measurements.size,
+        uiState.measurementUnit,
+        uiState.exportOptions.preset,
+        uiState.selectedExportFormat,
+        expandedViewport
+    ) {
         listOf(
             RetroMenuCategory(
                 title = "File",

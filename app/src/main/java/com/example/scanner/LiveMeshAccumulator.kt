@@ -267,6 +267,57 @@ class LiveMeshAccumulator(
         )
     }
 
+    /**
+     * Lightweight in-place screen projection of wireframe edges for CameraX fallback HUD
+     * (avoids copying the entire vertex/triangle/color arrays on the UI thread).
+     */
+    fun projectWireframeEdges(
+        eye: Vec3,
+        fwd: Vec3,
+        right: Vec3,
+        up: Vec3,
+        tanHalfFovH: Float,
+        tanHalfFovV: Float,
+        maxEdges: Int = 750
+    ): List<ScreenEdge2D> = synchronized(lock) {
+        val edgeCount = edgeIndices.size / 2
+        val vCount = vertexRgb.size
+        if (edgeCount == 0 || vCount == 0) return emptyList()
+
+        val stride = (edgeCount / maxEdges).coerceAtLeast(1)
+        val out = ArrayList<ScreenEdge2D>(minOf(edgeCount, maxEdges))
+        var e = 0
+        while (e < edgeCount) {
+            val a = edgeIndices[e * 2]
+            val b = edgeIndices[e * 2 + 1]
+            if (a < vCount && b < vCount) {
+                val ba = a * 3
+                val rax = vertexPos[ba] - eye.x
+                val ray = vertexPos[ba + 1] - eye.y
+                val raz = vertexPos[ba + 2] - eye.z
+                val da = rax * fwd.x + ray * fwd.y + raz * fwd.z
+                if (da > 0.15f) {
+                    val bb = b * 3
+                    val rbx = vertexPos[bb] - eye.x
+                    val rby = vertexPos[bb + 1] - eye.y
+                    val rbz = vertexPos[bb + 2] - eye.z
+                    val db = rbx * fwd.x + rby * fwd.y + rbz * fwd.z
+                    if (db > 0.15f) {
+                        val x0 = ((rax * right.x + ray * right.y + raz * right.z) / (da * tanHalfFovH) + 1f) * 0.5f
+                        val y0 = (1f - (rax * up.x + ray * up.y + raz * up.z) / (da * tanHalfFovV)) * 0.5f
+                        val x1 = ((rbx * right.x + rby * right.y + rbz * right.z) / (db * tanHalfFovH) + 1f) * 0.5f
+                        val y1 = (1f - (rbx * up.x + rby * up.y + rbz * up.z) / (db * tanHalfFovV)) * 0.5f
+                        if ((x0 in -0.1f..1.1f && y0 in -0.1f..1.1f) || (x1 in -0.1f..1.1f && y1 in -0.1f..1.1f)) {
+                            out.add(ScreenEdge2D(x0, y0, x1, y1))
+                        }
+                    }
+                }
+            }
+            e += stride
+        }
+        out
+    }
+
     /** Exports welded vertices & real surface triangle indices for saving & Studio editing. */
     fun exportPointsAndTriangles(): Pair<List<SpatialPoint>, IntArray> = synchronized(lock) {
         val vCount = vertexRgb.size

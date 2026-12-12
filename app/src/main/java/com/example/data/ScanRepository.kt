@@ -137,13 +137,14 @@ class ScanRepository(
         options: ExportOptions
     ): Pair<Uri, File> = withContext(Dispatchers.IO) {
         val fileName = buildExportFileName(scanTitle, format, options.preset.id)
+        val mtlName = if (format == ExportFormat.OBJ) fileName.removeSuffix(".obj") + ".mtl" else null
         val outFile = File(exportsDir, fileName)
         BufferedOutputStream(FileOutputStream(outFile)).use { bos ->
-            ExportEngine.export(mesh, format, options, scanTitle, bos)
+            ExportEngine.export(mesh, format, options, scanTitle, bos, mtlFileName = mtlName)
         }
         // Also emit companion .mtl when exporting OBJ
-        if (format == ExportFormat.OBJ) {
-            val mtlFile = File(exportsDir, fileName.removeSuffix(".obj") + ".mtl")
+        if (mtlName != null) {
+            val mtlFile = File(exportsDir, mtlName)
             BufferedOutputStream(FileOutputStream(mtlFile)).use { bos ->
                 ExportEngine.writeMtl(bos)
             }

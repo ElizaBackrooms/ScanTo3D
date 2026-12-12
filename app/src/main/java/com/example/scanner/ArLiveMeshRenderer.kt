@@ -27,19 +27,28 @@ class ArLiveMeshRenderer {
 
     private var cachedVersion = -1
     private var vertexBuffer: FloatBuffer? = null
+    private var vertexCapFloats = 0
     private var colorBuffer: FloatBuffer? = null
+    private var colorCapFloats = 0
 
     // GLES 2.0 drawElements reliably supports unsigned short (<= 65535 vertices)
     private var triIndexBuffer: ShortBuffer? = null
+    private var triCapShorts = 0
     private var triIndexCount = 0
+    private var triScratch = ShortArray(0)
 
     private var edgeIndexBuffer: ShortBuffer? = null
+    private var edgeCapShorts = 0
     private var edgeIndexCount = 0
+    private var edgeScratch = ShortArray(0)
 
     fun createOnGlThread() {
+        cachedVersion = -1
         val vsSurface = compileShader(GLES20.GL_VERTEX_SHADER, SURFACE_VS)
         val fsSurface = compileShader(GLES20.GL_FRAGMENT_SHADER, SURFACE_FS)
         surfaceProgram = linkProgram(vsSurface, fsSurface)
+        GLES20.glDeleteShader(vsSurface)
+        GLES20.glDeleteShader(fsSurface)
         uMvpSurface = GLES20.glGetUniformLocation(surfaceProgram, "u_Mvp")
         aPosSurface = GLES20.glGetAttribLocation(surfaceProgram, "a_Position")
         aColSurface = GLES20.glGetAttribLocation(surfaceProgram, "a_Color")
@@ -47,6 +56,8 @@ class ArLiveMeshRenderer {
         val vsWire = compileShader(GLES20.GL_VERTEX_SHADER, WIRE_VS)
         val fsWire = compileShader(GLES20.GL_FRAGMENT_SHADER, WIRE_FS)
         wireProgram = linkProgram(vsWire, fsWire)
+        GLES20.glDeleteShader(vsWire)
+        GLES20.glDeleteShader(fsWire)
         uMvpWire = GLES20.glGetUniformLocation(wireProgram, "u_Mvp")
         uColorWire = GLES20.glGetUniformLocation(wireProgram, "u_Color")
         aPosWire = GLES20.glGetAttribLocation(wireProgram, "a_Position")
@@ -117,81 +128,97 @@ class ArLiveMeshRenderer {
         GLES20.glDisable(GLES20.GL_BLEND)
     }
 
+    private fun ensureFloatBuffer(current: FloatBuffer?, currentCap: Int, needed: Int): Pair<FloatBuffer, Int> {
+        if (current != null && currentCap >= needed) return current to currentCap
+        val newCap = maxOf(needed, (currentCap * 3) / 2, 4096)
+        val buf = ByteBuffer.allocateDirect(newCap * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        return buf to newCap
+    }
+
+    private fun ensureShortBuffer(current: ShortBuffer?, currentCap: Int, needed: Int): Pair<ShortBuffer, Int> {
+        if (current != null && currentCap >= needed) return current to currentCap
+        val newCap = maxOf(needed, (currentCap * 3) / 2, 8192)
+        val buf = ByteBuffer.allocateDirect(newCap * 2).order(ByteOrder.nativeOrder()).asShortBuffer()
+        return buf to newCap
+    }
+
     private fun uploadSnapshot(snap: LiveMeshGlSnapshot) {
         if (snap.vertexCount == 0) {
-            vertexBuffer = null
-            colorBuffer = null
-            triIndexBuffer = null
-            edgeIndexBuffer = null
             triIndexCount = 0
             edgeIndexCount = 0
             return
         }
 
         val safeVerts = snap.vertexCount.coerceAtMost(65_000)
+        val neededVertFloats = safeVerts * 3
+        val neededColFloats = safeVerts * 4
 
-        vertexBuffer = ByteBuffer
-            .allocateDirect(safeVerts * 3 * 4)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer()
-            .apply {
-                put(snap.vertices, 0, safeVerts * 3)
-                position(0)
-            }
+        val (vBuf, vCap) = ensureFloatBuffer(vertexBuffer, vertexCapFloats, neededVertFloats)
+        vertexBuffer = vBuf
+        vertexCapFloats = vCap
+        vBuf.position(0)
+        vBuf.put(snap.vertices, 0, neededVertFloats)
+        vBuf.position(0)
 
-        colorBuffer = ByteBuffer
-            .allocateDirect(safeVerts * 4 * 4)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer()
-            .apply {
-                put(snap.colors, 0, safeVerts * 4)
-                position(0)
-            }
+        val (cBuf, cCap) = ensureFloatBuffer(colorBuffer, colorCapFloats, neededColFloats)
+        colorBuffer = cBuf
+        colorCapFloats = cCap
+        cBuf.position(0)
+        cBuf.put(snap.colors, 0, neededColFloats)
+        cBuf.position(0)
 
-        // Filter indices safely under unsigned short limit (65000)
+        // Filter indices safely under unsigned short limit (65000) using reusable scratch array
         val validTriCount = snap.triIndices.size
-        val triShorts = ShortArray(validTriCount)
+        if (triScratch.size < validTriCount) {
+            triScratch = ShortArray(maxOf(validTriCount, triScratch.size * 2))
+        }
         var tWrite = 0
         var t = 0
         while (t + 2 < validTriCount) {
             val a = snap.triIndices[t]
             val b = snap.triIndices[t + 1]
             val c = snap.triIndices[t + 2]
-            if (a < safeVerts && b < safeVerts && c < safeVerts) {
-                triShorts[tWrite++] = a.toShort()
-                triShorts[tWrite++] = b.toShort()
-                triShorts[tWrite++] = c.toShort()
+            if (a in 0 until safeVerts && b in 0 until safeVerts && c in 0 until safeVerts) {
+                triScratch[tWrite++] = a.toShort()
+                triScratch[tWrite++] = b.toShort()
+                triScratch[tWrite++] = c.toShort()
             }
             t += 3
         }
         triIndexCount = tWrite
-        triIndexBuffer = if (tWrite > 0) {
-            ByteBuffer.allocateDirect(tWrite * 2).order(ByteOrder.nativeOrder()).asShortBuffer().apply {
-                put(triShorts, 0, tWrite)
-                position(0)
-            }
-        } else null
+        if (tWrite > 0) {
+            val (tBuf, tCap) = ensureShortBuffer(triIndexBuffer, triCapShorts, tWrite)
+            triIndexBuffer = tBuf
+            triCapShorts = tCap
+            tBuf.position(0)
+            tBuf.put(triScratch, 0, tWrite)
+            tBuf.position(0)
+        }
 
         val validEdgeCount = snap.edgeIndices.size
-        val edgeShorts = ShortArray(validEdgeCount)
+        if (edgeScratch.size < validEdgeCount) {
+            edgeScratch = ShortArray(maxOf(validEdgeCount, edgeScratch.size * 2))
+        }
         var eWrite = 0
         var e = 0
         while (e + 1 < validEdgeCount) {
             val a = snap.edgeIndices[e]
             val b = snap.edgeIndices[e + 1]
-            if (a < safeVerts && b < safeVerts) {
-                edgeShorts[eWrite++] = a.toShort()
-                edgeShorts[eWrite++] = b.toShort()
+            if (a in 0 until safeVerts && b in 0 until safeVerts) {
+                edgeScratch[eWrite++] = a.toShort()
+                edgeScratch[eWrite++] = b.toShort()
             }
             e += 2
         }
         edgeIndexCount = eWrite
-        edgeIndexBuffer = if (eWrite > 0) {
-            ByteBuffer.allocateDirect(eWrite * 2).order(ByteOrder.nativeOrder()).asShortBuffer().apply {
-                put(edgeShorts, 0, eWrite)
-                position(0)
-            }
-        } else null
+        if (eWrite > 0) {
+            val (eBuf, eCap) = ensureShortBuffer(edgeIndexBuffer, edgeCapShorts, eWrite)
+            edgeIndexBuffer = eBuf
+            edgeCapShorts = eCap
+            eBuf.position(0)
+            eBuf.put(edgeScratch, 0, eWrite)
+            eBuf.position(0)
+        }
     }
 
     private fun compileShader(type: Int, source: String): Int {

@@ -21,10 +21,11 @@ object ExportEngine {
         format: ExportFormat,
         options: ExportOptions,
         scanTitle: String,
-        output: OutputStream
+        output: OutputStream,
+        mtlFileName: String? = null
     ) {
         when (format) {
-            ExportFormat.OBJ -> writeObj(mesh, options, scanTitle, output)
+            ExportFormat.OBJ -> writeObj(mesh, options, scanTitle, output, mtlFileName)
             ExportFormat.GLB -> writeGlb(mesh, options, scanTitle, output)
             ExportFormat.PLY -> writePly(mesh, options, output)
             ExportFormat.HEIGHTMAP_PNG -> writeHeightmapPng(mesh, options, output)
@@ -74,13 +75,20 @@ object ExportEngine {
      * 1. Wavefront OBJ (.obj) — Compatible with Bryce 3D & Blender.
      * Writes v (with optional vertex RGB for Blender), vn, object/material groups, and f v//vn faces.
      */
-    fun writeObj(mesh: SpatialMesh, options: ExportOptions, scanTitle: String, output: OutputStream) {
+    fun writeObj(
+        mesh: SpatialMesh,
+        options: ExportOptions,
+        scanTitle: String,
+        output: OutputStream,
+        mtlFileName: String? = null
+    ) {
         val safeObj = scanTitle.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "RoomScan" }
+        val resolvedMtl = mtlFileName?.takeIf { it.isNotBlank() } ?: "$safeObj.mtl"
         val writer = BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8))
         writer.write("# LidarForge 3D — Wavefront OBJ Export\n")
         writer.write("# Preset: ${options.preset.label} | Axis: ${options.upAxis.label} | Scale: ${options.scaleFactor}\n")
         writer.write("# Vertices: ${mesh.vertexCount} | Triangles: ${mesh.triangleCount}\n")
-        writer.write("mtllib $safeObj.mtl\n")
+        writer.write("mtllib $resolvedMtl\n")
         writer.write("o $safeObj\n")
 
         val vCount = mesh.vertexCount
@@ -168,16 +176,21 @@ object ExportEngine {
 
     /**
      * 2. Binary glTF 2.0 (.glb) — Single-file binary asset for Blender & modern 3D engines.
-     * Packs POSITION (VEC3 f32), NORMAL (VEC3 f32), COLOR_0 (VEC4 f32), and UNSIGNED_INT indices.
+     * Strictly follows glTF 2.0 right-handed Y-Up specification so Blender's glTF importer
+     * automatically places the room upright on Z-Up without double-rotating 90°.
+     * Packs POSITION (VEC3 f32), NORMAL (VEC3 f32), optional COLOR_0 (VEC4 f32), and UNSIGNED_INT indices.
      */
     fun writeGlb(mesh: SpatialMesh, options: ExportOptions, scanTitle: String, output: OutputStream) {
         val vCount = mesh.vertexCount
         val iCount = mesh.indices.size
         if (vCount == 0) return
 
+        // glTF 2.0 mandates right-handed Y-Up; Blender's glTF importer handles Y-Up -> Z-Up automatically
+        val gltfOpts = options.copy(upAxis = UpAxis.Y_UP)
+        val hasColors = options.includeVertexColors
         val posBytes = vCount * 12
         val normBytes = vCount * 12
-        val colBytes = vCount * 16
+        val colBytes = if (hasColors) vCount * 16 else 0
         val idxBytes = iCount * 4
         val rawBinLen = posBytes + normBytes + colBytes + idxBytes
         val paddedBinLen = (rawBinLen + 3) and 3.inv()
@@ -189,7 +202,7 @@ object ExportEngine {
 
         for (i in 0 until vCount) {
             val b = i * 3
-            val p = transformPosition(mesh.vertices[b], mesh.vertices[b + 1], mesh.vertices[b + 2], mesh, options)
+            val p = transformPosition(mesh.vertices[b], mesh.vertices[b + 1], mesh.vertices[b + 2], mesh, gltfOpts)
             minX = min(minX, p.x); maxX = max(maxX, p.x)
             minY = min(minY, p.y); maxY = max(maxY, p.y)
             minZ = min(minZ, p.z); maxZ = max(maxZ, p.z)
@@ -199,17 +212,19 @@ object ExportEngine {
         }
         for (i in 0 until vCount) {
             val b = i * 3
-            val n = transformNormal(mesh.normals[b], mesh.normals[b + 1], mesh.normals[b + 2], options)
+            val n = transformNormal(mesh.normals[b], mesh.normals[b + 1], mesh.normals[b + 2], gltfOpts)
             binBuf.putFloat(n.x)
             binBuf.putFloat(n.y)
             binBuf.putFloat(n.z)
         }
-        for (i in 0 until vCount) {
-            val col = mesh.colors[i]
-            binBuf.putFloat(AndroidColor.red(col) / 255f)
-            binBuf.putFloat(AndroidColor.green(col) / 255f)
-            binBuf.putFloat(AndroidColor.blue(col) / 255f)
-            binBuf.putFloat(1.0f)
+        if (hasColors) {
+            for (i in 0 until vCount) {
+                val col = mesh.colors[i]
+                binBuf.putFloat(AndroidColor.red(col) / 255f)
+                binBuf.putFloat(AndroidColor.green(col) / 255f)
+                binBuf.putFloat(AndroidColor.blue(col) / 255f)
+                binBuf.putFloat(1.0f)
+            }
         }
         for (idx in mesh.indices) {
             binBuf.putInt(idx)
@@ -218,26 +233,45 @@ object ExportEngine {
             binBuf.put(0)
         }
 
-        val safeName = scanTitle.replace("\"", "'").ifBlank { "LidarForgeRoom" }
-        val mode = if (iCount >= 3) 4 else 0 // 4 = TRIANGLES, 0 = POINTS
-        val indicesAttr = if (iCount >= 3) ""","indices":3""" else ""
-        val indicesAccessor = if (iCount >= 3) {
-            """,{"bufferView":3,"componentType":5125,"count":$iCount,"type":"SCALAR"}"""
-        } else ""
-        val indicesBufferView = if (iCount >= 3) {
-            """,{"buffer":0,"byteOffset":${posBytes + normBytes + colBytes},"byteLength":$idxBytes,"target":34963}"""
-        } else ""
+        val safeName = scanTitle
+            .replace("\\", "\\\\")
+            .replace("\"", "'")
+            .replace(Regex("[\\r\\n\\t\\u0000-\\u001F]"), " ")
+            .trim()
+            .ifBlank { "LidarForgeRoom" }
 
-        val jsonStr = String.format(
-            Locale.US,
-            """{"asset":{"version":"2.0","generator":"LidarForge 3D Android"},"scene":0,"scenes":[{"name":"%s","nodes":[0]}],"nodes":[{"name":"%s","mesh":0}],"materials":[{"name":"ScannedRoomMat","pbrMetallicRoughness":{"baseColorFactor":[1.0,1.0,1.0,1.0],"metallicFactor":0.05,"roughnessFactor":0.85},"doubleSided":true}],"meshes":[{"name":"%s","primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"COLOR_0":2}%s,"material":0,"mode":%d}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":%d,"type":"VEC3","min":[%.5f,%.5f,%.5f],"max":[%.5f,%.5f,%.5f]},{"bufferView":1,"componentType":5126,"count":%d,"type":"VEC3"},{"bufferView":2,"componentType":5126,"count":%d,"type":"VEC4"}%s],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":%d,"target":34962},{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":34962},{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":34962}%s],"buffers":[{"byteLength":%d}]}""",
-            safeName, safeName, safeName,
-            indicesAttr, mode,
-            vCount, minX, minY, minZ, maxX, maxY, maxZ,
-            vCount, vCount, indicesAccessor,
-            posBytes, posBytes, normBytes, posBytes + normBytes, colBytes, indicesBufferView,
-            paddedBinLen
-        )
+        val mode = if (iCount >= 3) 4 else 0 // 4 = TRIANGLES, 0 = POINTS
+        val colorAttr = if (hasColors) ""","COLOR_0":2""" else ""
+        val idxAccessorSlot = if (hasColors) 3 else 2
+        val indicesAttr = if (iCount >= 3) ""","indices":$idxAccessorSlot""" else ""
+
+        val accessors = buildString {
+            append(
+                String.format(
+                    Locale.US,
+                    """{"bufferView":0,"componentType":5126,"count":%d,"type":"VEC3","min":[%.5f,%.5f,%.5f],"max":[%.5f,%.5f,%.5f]},{"bufferView":1,"componentType":5126,"count":%d,"type":"VEC3"}""",
+                    vCount, minX, minY, minZ, maxX, maxY, maxZ, vCount
+                )
+            )
+            if (hasColors) {
+                append(""",{"bufferView":2,"componentType":5126,"count":$vCount,"type":"VEC4"}""")
+            }
+            if (iCount >= 3) {
+                append(""",{"bufferView":$idxAccessorSlot,"componentType":5125,"count":$iCount,"type":"SCALAR"}""")
+            }
+        }
+
+        val bufferViews = buildString {
+            append("""{"buffer":0,"byteOffset":0,"byteLength":$posBytes,"target":34962},{"buffer":0,"byteOffset":$posBytes,"byteLength":$normBytes,"target":34962}""")
+            if (hasColors) {
+                append(""",{"buffer":0,"byteOffset":${posBytes + normBytes},"byteLength":$colBytes,"target":34962}""")
+            }
+            if (iCount >= 3) {
+                append(""",{"buffer":0,"byteOffset":${posBytes + normBytes + colBytes},"byteLength":$idxBytes,"target":34963}""")
+            }
+        }
+
+        val jsonStr = """{"asset":{"version":"2.0","generator":"LidarForge 3D Android"},"scene":0,"scenes":[{"name":"$safeName","nodes":[0]}],"nodes":[{"name":"$safeName","mesh":0}],"materials":[{"name":"ScannedRoomMat","pbrMetallicRoughness":{"baseColorFactor":[1.0,1.0,1.0,1.0],"metallicFactor":0.05,"roughnessFactor":0.85},"doubleSided":true}],"meshes":[{"name":"$safeName","primitives":[{"attributes":{"POSITION":0,"NORMAL":1$colorAttr}$indicesAttr,"material":0,"mode":$mode}]}],"accessors":[$accessors],"bufferViews":[$bufferViews],"buffers":[{"byteLength":$paddedBinLen}]}"""
 
         val jsonRaw = jsonStr.toByteArray(Charsets.UTF_8)
         val paddedJsonLen = (jsonRaw.size + 3) and 3.inv()

@@ -450,15 +450,12 @@ private fun DrawScope.drawTrianglesSorted(
     extras: StudioSkinExtras
 ) {
     val triCount = mesh.triangleCount
-    // Keep up to 10,000 contiguous visible triangles (avoids Swiss-cheese skipping)
-    val maxDrawn = 10_000
-    val order = ArrayList<Int>(min(triCount, maxDrawn))
+    val maxDrawn = 12_000
     val depths = FloatArray(triCount)
+    val allVisible = ArrayList<Int>(min(triCount, maxDrawn))
 
-    // First collect all on-screen visible triangles
-    val stride = if (triCount > maxDrawn * 2) (triCount / maxDrawn).coerceAtLeast(1) else 1
-    var t = 0
-    while (t < triCount) {
+    // Collect on-screen non-degenerate triangles across the ENTIRE room (never break early & chop off walls!)
+    for (t in 0 until triCount) {
         val base = t * 3
         val i0 = mesh.indices[base]
         val i1 = mesh.indices[base + 1]
@@ -470,12 +467,24 @@ private fun DrawScope.drawTrianglesSorted(
             if (!(max(x0, max(x1, x2)) < -30f || min(x0, min(x1, x2)) > size.width + 30f ||
                     max(y0, max(y1, y2)) < -30f || min(y0, min(y1, y2)) > size.height + 30f)
             ) {
-                depths[t] = (projZ[i0] + projZ[i1] + projZ[i2]) * 0.3333f
-                order.add(t)
-                if (order.size >= maxDrawn) break
+                val area2 = abs((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0))
+                if (area2 >= 0.6f) {
+                    depths[t] = (projZ[i0] + projZ[i1] + projZ[i2]) * 0.3333f
+                    allVisible.add(t)
+                }
             }
         }
-        t += stride
+    }
+
+    val order = if (allVisible.size <= maxDrawn) {
+        allVisible
+    } else {
+        val step = allVisible.size.toFloat() / maxDrawn
+        ArrayList<Int>(maxDrawn).apply {
+            for (k in 0 until maxDrawn) {
+                add(allVisible[(k * step).toInt().coerceAtMost(allVisible.lastIndex)])
+            }
+        }
     }
     order.sortWith { a, b -> depths[b].compareTo(depths[a]) } // painter's back-to-front
 
